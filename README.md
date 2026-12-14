@@ -26,6 +26,12 @@ idempotency guards, and an admin debug log viewer.
   around two PHP 8.2 undefined-key bugs that broke the entire downloads list.
 - **Safety net** — auto-completes renewal orders stuck in `processing`.
 - **Manual grant tool** — "Grant renewal downloads & credit" order action for retries.
+- **Auto re-grant on file swap** — when a subscription product's downloadable
+  files change, current files are re-granted to every active subscriber's most
+  recent paid order, so a late monthly swap never leaves customers on the old file.
+- **Monthly file queue** — WooCommerce → JBT File Queue schedules next month's
+  file to replace the product download at a set time (default 12:05 AM on the 1st,
+  ahead of renewals), which then triggers the auto re-grant.
 - **Debug log viewer** — admin page under WooCommerce showing the dedicated log file with
   download/clear actions.
 

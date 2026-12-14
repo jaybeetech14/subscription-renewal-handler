@@ -12,9 +12,13 @@
  *   114180 = Premium Subscription  ($24 credit / month, 3 downloads)
  *   114181 = VIP Subscription      ($30 credit / month, 5 downloads)
  *
- * Last updated: October 14, 2026
+ * Last updated: December 14, 2026
  *
  * CHANGELOG:
+ *   December 14, 2026 - Added auto re-grant when the monthly file is swapped,
+ *                      plus a monthly file queue (WooCommerce > JBT File Queue)
+ *                      to schedule next month's file release ahead of renewals.
+ *
  *   October 14, 2026 - Fixed all downloads disappearing from the Downloads tab.
  *                      Two PHP 8.2 bugs were breaking the entire downloads list:
  *                      (1) the download sorter called intval() on
@@ -1002,4 +1006,438 @@ function jbt_show_subscription_download_on_order( $downloads, $order ) {
     }
 
     return $downloads;
+}
+
+/**
+ * ============================================================
+ * AUTO RE-GRANT WHEN THE MONTHLY FILE IS SWAPPED
+ *
+ * PASTE THIS AT THE BOTTOM OF THE EXISTING SNIPPET.
+ * It relies on jbt_log(), jbt_grant_download_access() and the
+ * JBT_SUBSCRIPTION_CREDITS constant defined above.
+ *
+ * Problem this fixes: renewals run around 3-4 AM on the 1st and grant
+ * whatever file is on the product at that moment. If the new month's
+ * file is swapped in later, customers are left with the old file (or
+ * no working permission). This watches the three subscription products
+ * and, when their downloadable files change, re-grants the current
+ * file to every active subscriber's most recent paid order.
+ *
+ * It does not touch store credit and does not set or read the
+ * _renewal_download_granted / _renewal_store_credit_awarded flags,
+ * so it can never double-award credit.
+ * ============================================================
+ */
+
+/**
+ * Build a signature from a product's current download IDs.
+ */
+function jbt_download_signature( $product ) {
+    $parts = array();
+    foreach ( $product->get_downloads() as $download_id => $download ) {
+        $parts[] = $download_id . '~' . $download->get_file() . '~' . $download->get_name();
+    }
+    sort( $parts );
+    return md5( implode( '|', $parts ) );
+}
+
+/**
+ * Seed the baseline for each subscription product the first time an
+ * admin page loads after this code is installed. Without this, the
+ * first file swap after installation would only store a baseline and
+ * would not re-grant.
+ */
+add_action( 'admin_init', 'jbt_seed_download_baselines' );
+function jbt_seed_download_baselines() {
+    foreach ( array_keys( JBT_SUBSCRIPTION_CREDITS ) as $pid ) {
+        $option = 'jbt_download_sig_' . $pid;
+        if ( get_option( $option, '' ) !== '' ) {
+            continue;
+        }
+        $product = wc_get_product( $pid );
+        if ( $product ) {
+            update_option( $option, jbt_download_signature( $product ), false );
+            jbt_log( "JBT: Baseline download signature seeded for product $pid." );
+        }
+    }
+}
+
+/**
+ * Detect a change in the product's downloadable files on save.
+ * The first time a product is seen, its current files are stored as
+ * the baseline and nothing is re-granted.
+ */
+add_action( 'woocommerce_update_product', 'jbt_detect_download_file_change', 20, 2 );
+function jbt_detect_download_file_change( $product_id, $product = null ) {
+    $product_id = (int) $product_id;
+
+    if ( ! array_key_exists( $product_id, JBT_SUBSCRIPTION_CREDITS ) ) {
+        return;
+    }
+
+    if ( ! $product ) {
+        $product = wc_get_product( $product_id );
+    }
+    if ( ! $product ) {
+        return;
+    }
+
+    $new_sig = jbt_download_signature( $product );
+    $option  = 'jbt_download_sig_' . $product_id;
+    $old_sig = get_option( $option, '' );
+
+    if ( $new_sig === $old_sig ) {
+        return;
+    }
+
+    update_option( $option, $new_sig, false );
+
+    if ( $old_sig === '' ) {
+        jbt_log( "JBT: Baseline download signature stored for product $product_id (no re-grant on first run)." );
+        return;
+    }
+
+    jbt_log( "JBT: Downloadable files changed on product $product_id - queueing re-grant for active subscribers." );
+    jbt_schedule_product_regrant( $product_id );
+}
+
+/**
+ * Queue a re-grant as a background job (Action Scheduler, which
+ * WooCommerce Subscriptions already depends on) so a product save
+ * never has to wait for it.
+ */
+function jbt_schedule_product_regrant( $product_id ) {
+    $args = array( (int) $product_id );
+
+    if ( function_exists( 'as_schedule_single_action' ) ) {
+        if ( function_exists( 'as_has_scheduled_action' ) && as_has_scheduled_action( 'jbt_regrant_product_downloads', $args, 'jbt' ) ) {
+            return;
+        }
+        as_schedule_single_action( time() + 30, 'jbt_regrant_product_downloads', $args, 'jbt' );
+    } else {
+        wp_schedule_single_event( time() + 30, 'jbt_regrant_product_downloads', $args );
+    }
+}
+
+/**
+ * The background job: for every active (or pending-cancel) subscription
+ * on this product, re-run the download grant on the subscription's most
+ * recent order, as long as that order is paid.
+ *
+ * jbt_grant_download_access() revokes permissions for files no longer on
+ * the product and creates permissions for the current file(s).
+ */
+add_action( 'jbt_regrant_product_downloads', 'jbt_regrant_product_downloads', 10, 1 );
+function jbt_regrant_product_downloads( $product_id ) {
+    $product_id = (int) $product_id;
+    jbt_log( "JBT: === Re-grant started for product $product_id ===" );
+
+    if ( ! function_exists( 'wcs_get_subscriptions' ) ) {
+        jbt_log( 'JBT: wcs_get_subscriptions() not available - aborting re-grant.' );
+        return;
+    }
+
+    $subscriptions = wcs_get_subscriptions( array(
+        'product_id'             => $product_id,
+        'subscription_status'    => array( 'active', 'pending-cancel' ),
+        'subscriptions_per_page' => -1,
+    ) );
+
+    $ok      = 0;
+    $failed  = 0;
+    $skipped = 0;
+
+    $product      = wc_get_product( $product_id );
+    $current_sig  = $product ? jbt_download_signature( $product ) : '';
+    $file_names   = array();
+    if ( $product ) {
+        foreach ( $product->get_downloads() as $download ) {
+            $file_names[] = $download->get_name();
+        }
+    }
+
+    foreach ( $subscriptions as $subscription ) {
+        $customer_id = $subscription->get_customer_id();
+        $order       = $subscription->get_last_order( 'all' );
+
+        if ( ! $customer_id || ! $order ) {
+            $skipped++;
+            continue;
+        }
+
+        // Only grant against a paid order. An unpaid pending renewal gets
+        // its grant when it is paid.
+        if ( ! $order->has_status( array( 'completed', 'processing' ) ) ) {
+            jbt_log( "JBT: Re-grant skipped for subscription #" . $subscription->get_id() . " - latest order #" . $order->get_id() . " is " . $order->get_status() . "." );
+            $skipped++;
+            continue;
+        }
+
+        if ( jbt_grant_download_access( $order, $product_id, $customer_id ) ) {
+            $ok++;
+
+            // Record in the order history which file was granted, once per
+            // file change. (WooCommerce hides permissions to files that
+            // have since been removed, so the Downloadable permissions box
+            // on older orders goes blank; this note is the lasting record.)
+            if ( $current_sig && $order->get_meta( '_jbt_regrant_sig', true ) !== $current_sig ) {
+                $order->add_order_note(
+                    sprintf( 'Download access re-granted after the monthly file changed: %s.', implode( ', ', $file_names ) )
+                );
+                $order->update_meta_data( '_jbt_regrant_sig', $current_sig );
+                $order->save();
+            }
+        } else {
+            $failed++;
+        }
+    }
+
+    jbt_log( "JBT: === Re-grant complete for product $product_id: $ok granted, $failed failed, $skipped skipped ===" );
+}
+
+/**
+ * ONE-CLICK RE-GRANT FOR ALL THREE PRODUCTS
+ *
+ * While logged in as an admin, visit:
+ *   https://appliqueandembroideryoriginals.com/wp-admin/?jbt_regrant_all=1
+ * This queues a re-grant for every subscription product. It is safe to
+ * run repeatedly: existing permissions are left alone and no credit is
+ * awarded. Watch progress in WooCommerce > JBT Debug Log.
+ */
+add_action( 'admin_init', 'jbt_manual_regrant_all_trigger' );
+function jbt_manual_regrant_all_trigger() {
+    if ( ! isset( $_GET['jbt_regrant_all'] ) || ! current_user_can( 'manage_woocommerce' ) ) {
+        return;
+    }
+
+    foreach ( array_keys( JBT_SUBSCRIPTION_CREDITS ) as $pid ) {
+        jbt_schedule_product_regrant( $pid );
+    }
+
+    jbt_log( 'JBT: Manual re-grant for all subscription products queued by admin.' );
+    wp_safe_redirect( admin_url( 'admin.php?page=jbt-debug-log' ) );
+    exit;
+}
+
+/**
+ * JBT: Monthly file queue (add-on)
+ *
+ * Paste at the bottom of the existing snippet, AFTER the auto re-grant
+ * add-on. No opening PHP tag (Code Snippets plugin adds its own).
+ *
+ * Adds WooCommerce -> JBT File Queue. Upload next month's file any time,
+ * pick the product and a release date/time (default: 12:05 AM on the 1st).
+ * At that moment the product's downloadable file is swapped automatically.
+ * Saving the product triggers the auto re-grant add-on, and the 3 AM
+ * renewals then pick up the new file directly.
+ *
+ * Depends on: jbt_log(), JBT_SUBSCRIPTION_CREDITS, and the auto re-grant add-on.
+ */
+
+define( 'JBT_FILE_QUEUE_OPTION', 'jbt_file_queue' );
+
+function jbt_fq_get() {
+    $q = get_option( JBT_FILE_QUEUE_OPTION, array() );
+    return is_array( $q ) ? $q : array();
+}
+function jbt_fq_save( $q ) {
+    update_option( JBT_FILE_QUEUE_OPTION, array_values( $q ), false );
+}
+
+/* ---------- Release logic ---------- */
+
+add_action( 'jbt_release_queued_file', 'jbt_fq_release_item' );
+
+function jbt_fq_release_item( $item_id ) {
+    $queue = jbt_fq_get();
+    foreach ( $queue as $i => $item ) {
+        if ( $item['id'] !== $item_id || $item['status'] !== 'queued' ) {
+            continue;
+        }
+        $product = wc_get_product( (int) $item['product_id'] );
+        if ( ! $product ) {
+            $queue[ $i ]['status'] = 'failed';
+            jbt_fq_save( $queue );
+            jbt_log( "JBT FILE QUEUE: product {$item['product_id']} not found for {$item['name']}." );
+            return;
+        }
+
+        // Mark first so overlapping cron runs cannot release twice.
+        $queue[ $i ]['status']      = 'released';
+        $queue[ $i ]['released_at'] = time();
+        jbt_fq_save( $queue );
+
+        $download = new WC_Product_Download();
+        $download->set_id( wp_generate_uuid4() );
+        $download->set_name( $item['name'] );
+        $download->set_file( $item['url'] );
+
+        // Replace all existing files with the new month's file.
+        $product->set_downloads( array( $download->get_id() => $download ) );
+        $product->save(); // fires woocommerce_update_product -> auto re-grant add-on
+
+        jbt_log( "JBT FILE QUEUE: released '{$item['name']}' on product {$item['product_id']}." );
+        return;
+    }
+}
+
+// Safety net: release anything due (covers missed single events).
+add_action( 'jbt_fq_hourly_check', 'jbt_fq_release_due' );
+function jbt_fq_release_due() {
+    foreach ( jbt_fq_get() as $item ) {
+        if ( $item['status'] === 'queued' && (int) $item['release_ts'] <= time() ) {
+            jbt_fq_release_item( $item['id'] );
+        }
+    }
+}
+add_action( 'init', function () {
+    if ( ! wp_next_scheduled( 'jbt_fq_hourly_check' ) ) {
+        wp_schedule_event( time() + 300, 'hourly', 'jbt_fq_hourly_check' );
+    }
+} );
+
+/* ---------- Admin page ---------- */
+
+add_action( 'admin_menu', function () {
+    add_submenu_page( 'woocommerce', 'JBT File Queue', 'JBT File Queue', 'manage_woocommerce', 'jbt-file-queue', 'jbt_fq_render_page' );
+} );
+
+add_action( 'admin_init', 'jbt_fq_handle_post' );
+function jbt_fq_handle_post() {
+    if ( ! current_user_can( 'manage_woocommerce' ) || empty( $_POST['jbt_fq_action'] ) ) {
+        return;
+    }
+    check_admin_referer( 'jbt_fq' );
+    $action = sanitize_text_field( wp_unslash( $_POST['jbt_fq_action'] ) );
+    $queue  = jbt_fq_get();
+    $msg    = '';
+
+    if ( $action === 'add' ) {
+        $url  = esc_url_raw( wp_unslash( $_POST['jbt_fq_url'] ?? '' ) );
+        $name = sanitize_text_field( wp_unslash( $_POST['jbt_fq_name'] ?? '' ) );
+        $when = sanitize_text_field( wp_unslash( $_POST['jbt_fq_when'] ?? '' ) );
+        $pids = array_map( 'intval', (array) ( $_POST['jbt_fq_products'] ?? array() ) );
+        $pids = array_values( array_intersect( $pids, array_keys( JBT_SUBSCRIPTION_CREDITS ) ) );
+
+        try {
+            $ts = ( new DateTime( $when, wp_timezone() ) )->getTimestamp();
+        } catch ( Exception $e ) {
+            $ts = 0;
+        }
+
+        if ( ! $url || ! $name || ! $pids || ! $ts ) {
+            $msg = 'error:Please fill in the file, name, product(s) and release time.';
+        } else {
+            foreach ( $pids as $pid ) {
+                $id      = wp_generate_uuid4();
+                $queue[] = array(
+                    'id' => $id, 'product_id' => $pid, 'name' => $name, 'url' => $url,
+                    'release_ts' => $ts, 'status' => 'queued', 'created' => time(),
+                );
+                wp_schedule_single_event( max( $ts, time() + 15 ), 'jbt_release_queued_file', array( $id ) );
+            }
+            jbt_fq_save( $queue );
+            $msg = 'ok:Queued ' . count( $pids ) . ' release(s).';
+        }
+    } elseif ( $action === 'cancel' || $action === 'now' ) {
+        $target = sanitize_text_field( wp_unslash( $_POST['jbt_fq_id'] ?? '' ) );
+        foreach ( $queue as $i => $item ) {
+            if ( $item['id'] === $target && $item['status'] === 'queued' ) {
+                if ( $action === 'cancel' ) {
+                    $queue[ $i ]['status'] = 'cancelled';
+                    jbt_fq_save( $queue );
+                    $msg = 'ok:Cancelled.';
+                } else {
+                    jbt_fq_release_item( $target );
+                    $msg = 'ok:Released now.';
+                }
+                break;
+            }
+        }
+    }
+
+    wp_safe_redirect( add_query_arg( array( 'page' => 'jbt-file-queue', 'jbt_msg' => rawurlencode( $msg ) ), admin_url( 'admin.php' ) ) );
+    exit;
+}
+
+add_action( 'admin_enqueue_scripts', function ( $hook ) {
+    if ( strpos( (string) $hook, 'jbt-file-queue' ) !== false ) {
+        wp_enqueue_media();
+    }
+} );
+
+function jbt_fq_render_page() {
+    if ( ! current_user_can( 'manage_woocommerce' ) ) {
+        return;
+    }
+    $queue    = array_reverse( jbt_fq_get() );
+    $first    = new DateTime( 'first day of next month 00:05', wp_timezone() );
+    $default  = $first->format( 'Y-m-d\TH:i' );
+    $products = array_keys( JBT_SUBSCRIPTION_CREDITS );
+
+    echo '<div class="wrap"><h1>JBT File Queue</h1>';
+    if ( ! empty( $_GET['jbt_msg'] ) ) {
+        list( $type, $text ) = array_pad( explode( ':', rawurldecode( wp_unslash( $_GET['jbt_msg'] ) ), 2 ), 2, '' );
+        printf( '<div class="notice notice-%s"><p>%s</p></div>', $type === 'ok' ? 'success' : 'error', esc_html( $text ) );
+    }
+    ?>
+    <h2>Queue next month's file</h2>
+    <form method="post">
+        <?php wp_nonce_field( 'jbt_fq' ); ?>
+        <input type="hidden" name="jbt_fq_action" value="add">
+        <table class="form-table">
+            <tr><th>File (ZIP)</th><td>
+                <input type="text" id="jbt_fq_url" name="jbt_fq_url" class="regular-text" style="width:420px" placeholder="Upload or paste URL">
+                <button type="button" class="button" id="jbt_fq_pick">Upload / choose file</button>
+            </td></tr>
+            <tr><th>File name shown to customer</th><td>
+                <input type="text" name="jbt_fq_name" class="regular-text" placeholder="e.g. VIP-2027-Jan">
+            </td></tr>
+            <tr><th>Products</th><td>
+                <?php foreach ( $products as $pid ) :
+                    $p = wc_get_product( $pid ); ?>
+                    <label style="display:block"><input type="checkbox" name="jbt_fq_products[]" value="<?php echo (int) $pid; ?>">
+                        <?php echo esc_html( $p ? $p->get_name() : 'Product' ) . ' (#' . (int) $pid . ')'; ?></label>
+                <?php endforeach; ?>
+                <p class="description">One file can go to several tiers. To use a different file per tier, queue each separately.</p>
+            </td></tr>
+            <tr><th>Release at (site time)</th><td>
+                <input type="datetime-local" name="jbt_fq_when" value="<?php echo esc_attr( $default ); ?>">
+                <p class="description">Default is 12:05 AM on the 1st, ahead of the ~3 AM renewals.</p>
+            </td></tr>
+        </table>
+        <?php submit_button( 'Add to queue' ); ?>
+    </form>
+    <script>
+    jQuery(function($){
+        var frame;
+        $('#jbt_fq_pick').on('click', function(e){
+            e.preventDefault();
+            if (!frame) { frame = wp.media({ title: 'Choose file', button: { text: 'Use this file' }, multiple: false });
+                frame.on('select', function(){ $('#jbt_fq_url').val(frame.state().get('selection').first().toJSON().url); }); }
+            frame.open();
+        });
+    });
+    </script>
+
+    <h2>Queue</h2>
+    <table class="widefat striped"><thead><tr><th>Product</th><th>File name</th><th>Release</th><th>Status</th><th></th></tr></thead><tbody>
+    <?php if ( ! $queue ) : ?><tr><td colspan="5">Nothing queued.</td></tr><?php endif; ?>
+    <?php foreach ( $queue as $item ) : ?>
+        <tr>
+            <td>#<?php echo (int) $item['product_id']; ?></td>
+            <td><?php echo esc_html( $item['name'] ); ?></td>
+            <td><?php echo esc_html( wp_date( 'M j, Y g:i a', (int) $item['release_ts'] ) ); ?></td>
+            <td><?php echo esc_html( ucfirst( $item['status'] ) ); ?></td>
+            <td><?php if ( $item['status'] === 'queued' ) : ?>
+                <form method="post" style="display:inline"><?php wp_nonce_field( 'jbt_fq' ); ?>
+                    <input type="hidden" name="jbt_fq_id" value="<?php echo esc_attr( $item['id'] ); ?>">
+                    <button name="jbt_fq_action" value="now" class="button" onclick="return confirm('Release this file to subscribers now?')">Release now</button>
+                    <button name="jbt_fq_action" value="cancel" class="button">Cancel</button>
+                </form>
+            <?php endif; ?></td>
+        </tr>
+    <?php endforeach; ?>
+    </tbody></table></div>
+    <?php
 }
